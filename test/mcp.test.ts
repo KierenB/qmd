@@ -52,13 +52,14 @@ function initTestDatabase(db: Database): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       collection TEXT NOT NULL,
       path TEXT NOT NULL,
+      source_path TEXT NOT NULL,
       title TEXT NOT NULL,
       hash TEXT NOT NULL,
       created_at TEXT NOT NULL,
       modified_at TEXT NOT NULL,
       active INTEGER NOT NULL DEFAULT 1,
       FOREIGN KEY (hash) REFERENCES content(hash) ON DELETE CASCADE,
-      UNIQUE(collection, path)
+      UNIQUE(collection, source_path)
     )
   `);
 
@@ -155,9 +156,9 @@ function seedTestData(db: Database): void {
 
     // Then insert document metadata
     db.prepare(`
-      INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
-      VALUES ('docs', ?, ?, ?, ?, ?, 1)
-    `).run(doc.path, doc.title, doc.hash, now, now);
+      INSERT INTO documents (collection, path, source_path, title, hash, created_at, modified_at, active)
+      VALUES ('docs', ?, ?, ?, ?, ?, ?, 1)
+    `).run(doc.path, doc.path, doc.title, doc.hash, now, now);
   }
 
   // Add embeddings for vector search
@@ -716,9 +717,9 @@ describe("MCP Server", () => {
 
       // Then insert document metadata
       testDb.prepare(`
-        INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
-        VALUES ('docs', ?, ?, ?, ?, ?, 1)
-      `).run(path, "Podcast Episode", hash, now, now);
+        INSERT INTO documents (collection, path, source_path, title, hash, created_at, modified_at, active)
+        VALUES ('docs', ?, ?, ?, ?, ?, ?, 1)
+      `).run(path, path, "Podcast Episode", hash, now, now);
 
       // Simulate URL-encoded path from MCP client
       const encodedPath = "External%20Podcast%2F2023%20April%20-%20Interview.md";

@@ -40,6 +40,7 @@ function makeSearchResult(overrides: Partial<SearchResult> = {}): SearchResult {
   return {
     filepath: "qmd://archive/summit/keynote.md",
     displayPath: "qmd://archive/summit/keynote.md",
+    sourcePath: "summit/keynote.md",
     title: "Summit Keynote",
     context: TEST_CONTEXT,
     hash: "dc5590abcdef",
@@ -58,6 +59,7 @@ function makeDocumentResult(overrides: Partial<DocumentResult> = {}): DocumentRe
   return {
     filepath: "qmd://archive/summit/keynote.md",
     displayPath: "qmd://archive/summit/keynote.md",
+    sourcePath: "summit/keynote.md",
     title: "Summit Keynote",
     context: TEST_CONTEXT,
     hash: "dc5590abcdef",

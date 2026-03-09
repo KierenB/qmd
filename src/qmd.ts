@@ -1442,7 +1442,8 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
   for (const relativeFile of files) {
     const filepath = getRealPath(resolve(resolvedPwd, relativeFile));
     const path = handelize(relativeFile); // Normalize path for token-friendliness
-    seenPaths.add(path);
+    const sourcePath = relativeFile;      // Actual filesystem relative path (spaces preserved)
+    seenPaths.add(sourcePath);
 
     const content = readFileSync(filepath, "utf-8");
 
@@ -1455,8 +1456,8 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
     const hash = await hashContent(content);
     const title = extractTitle(content, relativeFile);
 
-    // Check if document exists in this collection with this path
-    const existing = findActiveDocument(db, collectionName, path);
+    // Check if document exists in this collection with this source path
+    const existing = findActiveDocument(db, collectionName, sourcePath);
 
     if (existing) {
       if (existing.hash === hash) {
@@ -1480,7 +1481,7 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
       indexed++;
       insertContent(db, hash, content, now);
       const stat = statSync(filepath);
-      insertDocument(db, collectionName, path, title, hash,
+      insertDocument(db, collectionName, path, sourcePath, title, hash,
         stat ? new Date(stat.birthtime).toISOString() : now,
         stat ? new Date(stat.mtime).toISOString() : now);
     }
@@ -1495,11 +1496,11 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
   }
 
   // Deactivate documents in this collection that no longer exist
-  const allActive = getActiveDocumentPaths(db, collectionName);
+  const allActive = getActiveDocumentPaths(db, collectionName); // returns source_path values
   let removed = 0;
-  for (const path of allActive) {
-    if (!seenPaths.has(path)) {
-      deactivateDocument(db, collectionName, path);
+  for (const activePath of allActive) {
+    if (!seenPaths.has(activePath)) {
+      deactivateDocument(db, collectionName, activePath);
       removed++;
     }
   }
@@ -1783,7 +1784,7 @@ function shortPath(dirpath: string): string {
   return dirpath;
 }
 
-function outputResults(results: { file: string; displayPath: string; title: string; body: string; score: number; context?: string | null; chunkPos?: number; hash?: string; docid?: string }[], query: string, opts: OutputOptions): void {
+function outputResults(results: { file: string; displayPath: string; sourcePath: string; title: string; body: string; score: number; context?: string | null; chunkPos?: number; hash?: string; docid?: string }[], query: string, opts: OutputOptions): void {
   const filtered = results.filter(r => r.score >= opts.minScore).slice(0, opts.limit);
 
   if (filtered.length === 0) {
@@ -1808,6 +1809,7 @@ function outputResults(results: { file: string; displayPath: string; title: stri
         ...(docid && { docid: `#${docid}` }),
         score: Math.round(row.score * 100) / 100,
         file: toQmdPath(row.displayPath),
+        sourceFile: row.sourcePath,
         title: row.title,
         ...(row.context && { context: row.context }),
         ...(body && { body }),
@@ -1816,11 +1818,11 @@ function outputResults(results: { file: string; displayPath: string; title: stri
     });
     console.log(JSON.stringify(output, null, 2));
   } else if (opts.format === "files") {
-    // Simple docid,score,filepath,context output
+    // Simple docid,score,sourceFile,context output (use sourcePath for accurate file opening)
     for (const row of filtered) {
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
       const ctx = row.context ? `,"${row.context.replace(/"/g, '""')}"` : "";
-      console.log(`#${docid},${row.score.toFixed(2)},${toQmdPath(row.displayPath)}${ctx}`);
+      console.log(`#${docid},${row.score.toFixed(2)},${row.sourcePath}${ctx}`);
     }
   } else if (opts.format === "cli") {
     for (let i = 0; i < filtered.length; i++) {
@@ -1879,16 +1881,17 @@ function outputResults(results: { file: string; displayPath: string; title: stri
     for (const row of filtered) {
       const titleAttr = row.title ? ` title="${row.title.replace(/"/g, '&quot;')}"` : "";
       const contextAttr = row.context ? ` context="${row.context.replace(/"/g, '&quot;')}"` : "";
+      const sourceFileAttr = row.sourcePath ? ` sourceFile="${escapeXml(row.sourcePath)}"` : "";
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
       let content = opts.full ? row.body : extractSnippet(row.body, query, 500, row.chunkPos).snippet;
       if (opts.lineNumbers) {
         content = addLineNumbers(content);
       }
-      console.log(`<file docid="#${docid}" name="${toQmdPath(row.displayPath)}"${titleAttr}${contextAttr}>\n${content}\n</file>\n`);
+      console.log(`<file docid="#${docid}" name="${toQmdPath(row.displayPath)}"${titleAttr}${contextAttr}${sourceFileAttr}>\n${content}\n</file>\n`);
     }
   } else {
     // CSV format
-    console.log("docid,score,file,title,context,line,snippet");
+    console.log("docid,score,file,sourceFile,title,context,line,snippet");
     for (const row of filtered) {
       const { line, snippet } = extractSnippet(row.body, query, 500, row.chunkPos);
       let content = opts.full ? row.body : snippet;
@@ -1897,7 +1900,7 @@ function outputResults(results: { file: string; displayPath: string; title: stri
       }
       const docid = row.docid || (row.hash ? row.hash.slice(0, 6) : "");
       const snippetText = content || "";
-      console.log(`#${docid},${row.score.toFixed(4)},${escapeCSV(toQmdPath(row.displayPath))},${escapeCSV(row.title || "")},${escapeCSV(row.context || "")},${line},${escapeCSV(snippetText)}`);
+      console.log(`#${docid},${row.score.toFixed(4)},${escapeCSV(toQmdPath(row.displayPath))},${escapeCSV(row.sourcePath || "")},${escapeCSV(row.title || "")},${escapeCSV(row.context || "")},${line},${escapeCSV(snippetText)}`);
     }
   }
 }
@@ -2018,6 +2021,7 @@ function search(query: string, opts: OutputOptions): void {
   const resultsWithContext = results.map(r => ({
     file: r.filepath,
     displayPath: r.displayPath,
+    sourcePath: r.sourcePath,
     title: r.title,
     body: r.body || "",
     score: r.score,
@@ -2099,6 +2103,7 @@ async function vectorSearch(query: string, opts: OutputOptions, _model: string =
     outputResults(results.map(r => ({
       file: r.file,
       displayPath: r.displayPath,
+      sourcePath: r.sourcePath,
       title: r.title,
       body: r.body,
       score: r.score,

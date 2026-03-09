@@ -31,8 +31,9 @@ import { disposeDefaultLlamaCpp } from "./llm.js";
 // =============================================================================
 
 type SearchResultItem = {
-  docid: string;  // Short docid (#abc123) for quick reference
-  file: string;
+  docid: string;        // Short docid (#abc123) for quick reference
+  file: string;         // Token-friendly normalized path (handelize output)
+  sourceFile: string;   // Actual filesystem relative path (spaces/chars preserved)
   title: string;
   score: number;
   context: string | null;
@@ -336,6 +337,7 @@ Intent-aware lex (C++ performance, not sports):
         return {
           docid: `#${r.docid}`,
           file: r.displayPath,
+          sourceFile: r.sourcePath,
           title: r.title,
           score: Math.round(r.score * 100) / 100,
           context: r.context,
@@ -405,7 +407,7 @@ Intent-aware lex (C++ performance, not sports):
           type: "resource",
           resource: {
             uri: `qmd://${encodeQmdPath(result.displayPath)}`,
-            name: result.displayPath,
+            name: result.sourcePath || result.displayPath,
             title: result.title,
             mimeType: "text/markdown",
             text,
@@ -476,7 +478,7 @@ Intent-aware lex (C++ performance, not sports):
           type: "resource",
           resource: {
             uri: `qmd://${encodeQmdPath(result.doc.displayPath)}`,
-            name: result.doc.displayPath,
+            name: result.doc.sourcePath || result.doc.displayPath,
             title: result.doc.title,
             mimeType: "text/markdown",
             text,
@@ -647,6 +649,7 @@ export async function startMcpHttpServer(port: number, options?: { quiet?: boole
           return {
             docid: `#${r.docid}`,
             file: r.displayPath,
+            sourceFile: r.sourcePath,
             title: r.title,
             score: Math.round(r.score * 100) / 100,
             context: r.context,

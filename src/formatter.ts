@@ -19,6 +19,7 @@ export type { SearchResult, MultiGetResult, DocumentResult };
 export type MultiGetFile = {
   filepath: string;
   displayPath: string;
+  sourcePath?: string;
   title: string;
   body: string;
   context?: string | null;
@@ -26,6 +27,7 @@ export type MultiGetFile = {
 } | {
   filepath: string;
   displayPath: string;
+  sourcePath?: string;
   title: string;
   body: string;
   context?: string | null;
@@ -112,6 +114,7 @@ export function searchResultsToJson(
       docid: `#${row.docid}`,
       score: Math.round(row.score * 100) / 100,
       file: row.displayPath,
+      sourceFile: row.sourcePath,
       title: row.title,
       ...(row.context && { context: row.context }),
       ...(body && { body }),
@@ -129,7 +132,7 @@ export function searchResultsToCsv(
   opts: FormatOptions = {}
 ): string {
   const query = opts.query || "";
-  const header = "docid,score,file,title,context,line,snippet";
+  const header = "docid,score,file,sourceFile,title,context,line,snippet";
   const rows = results.map(row => {
     const bodyStr = row.body || "";
     const { line, snippet } = extractSnippet(bodyStr, query, 500, row.chunkPos);
@@ -141,6 +144,7 @@ export function searchResultsToCsv(
       `#${row.docid}`,
       row.score.toFixed(4),
       escapeCSV(row.displayPath),
+      escapeCSV(row.sourcePath),
       escapeCSV(row.title),
       escapeCSV(row.context || ""),
       line,
@@ -156,7 +160,7 @@ export function searchResultsToCsv(
 export function searchResultsToFiles(results: SearchResult[]): string {
   return results.map(row => {
     const ctx = row.context ? `,"${row.context.replace(/"/g, '""')}"` : "";
-    return `#${row.docid},${row.score.toFixed(2)},${row.displayPath}${ctx}`;
+    return `#${row.docid},${row.score.toFixed(2)},${row.sourcePath}${ctx}`;
   }).join("\n");
 }
 
@@ -181,7 +185,10 @@ export function searchResultsToMarkdown(
       content = addLineNumbers(content);
     }
     const contextLine = row.context ? `**context:** ${row.context}\n` : "";
-    return `---\n# ${heading}\n\n**docid:** \`#${row.docid}\`\n${contextLine}\n${content}\n`;
+    const sourceFileLine = row.sourcePath && row.sourcePath !== row.displayPath
+      ? `**sourceFile:** ${row.sourcePath}\n`
+      : "";
+    return `---\n# ${heading}\n\n**docid:** \`#${row.docid}\`\n${contextLine}${sourceFileLine}\n${content}\n`;
   }).join("\n");
 }
 
@@ -201,7 +208,8 @@ export function searchResultsToXml(
       content = addLineNumbers(content);
     }
     const contextAttr = row.context ? ` context="${escapeXml(row.context)}"` : "";
-    return `<file docid="#${row.docid}" name="${escapeXml(row.displayPath)}"${titleAttr}${contextAttr}>\n${escapeXml(content)}\n</file>`;
+    const sourceFileAttr = row.sourcePath ? ` sourceFile="${escapeXml(row.sourcePath)}"` : "";
+    return `<file docid="#${row.docid}" name="${escapeXml(row.displayPath)}"${titleAttr}${contextAttr}${sourceFileAttr}>\n${escapeXml(content)}\n</file>`;
   });
   return items.join("\n\n");
 }
@@ -210,11 +218,11 @@ export function searchResultsToXml(
  * Format search results for MCP (simpler CSV format with pre-extracted snippets)
  */
 export function searchResultsToMcpCsv(
-  results: { docid: string; file: string; title: string; score: number; context: string | null; snippet: string }[]
+  results: { docid: string; file: string; sourceFile?: string; title: string; score: number; context: string | null; snippet: string }[]
 ): string {
-  const header = "docid,file,title,score,context,snippet";
+  const header = "docid,file,sourceFile,title,score,context,snippet";
   const rows = results.map(r =>
-    [`#${r.docid}`, r.file, r.title, r.score, r.context || "", r.snippet].map(escapeCSV).join(",")
+    [`#${r.docid}`, r.file, r.sourceFile || "", r.title, r.score, r.context || "", r.snippet].map(escapeCSV).join(",")
   );
   return [header, ...rows].join("\n");
 }
@@ -229,6 +237,7 @@ export function searchResultsToMcpCsv(
 export function documentsToJson(results: MultiGetFile[]): string {
   const output = results.map(r => ({
     file: r.displayPath,
+    ...(r.sourcePath && { sourceFile: r.sourcePath }),
     title: r.title,
     ...(r.context && { context: r.context }),
     ...(r.skipped ? { skipped: true, reason: r.skipReason } : { body: r.body }),
@@ -288,6 +297,7 @@ export function documentsToXml(results: MultiGetFile[]): string {
   const items = results.map(r => {
     let xml = "  <document>\n";
     xml += `    <file>${escapeXml(r.displayPath)}</file>\n`;
+    if (r.sourcePath) xml += `    <sourceFile>${escapeXml(r.sourcePath)}</sourceFile>\n`;
     xml += `    <title>${escapeXml(r.title)}</title>\n`;
     if (r.context) xml += `    <context>${escapeXml(r.context)}</context>\n`;
     if (r.skipped) {
@@ -312,6 +322,7 @@ export function documentsToXml(results: MultiGetFile[]): string {
 export function documentToJson(doc: DocumentResult): string {
   return JSON.stringify({
     file: doc.displayPath,
+    sourceFile: doc.sourcePath,
     title: doc.title,
     ...(doc.context && { context: doc.context }),
     hash: doc.hash,
@@ -341,6 +352,7 @@ export function documentToMarkdown(doc: DocumentResult): string {
 export function documentToXml(doc: DocumentResult): string {
   let xml = `<?xml version="1.0" encoding="UTF-8"?>\n<document>\n`;
   xml += `  <file>${escapeXml(doc.displayPath)}</file>\n`;
+  xml += `  <sourceFile>${escapeXml(doc.sourcePath)}</sourceFile>\n`;
   xml += `  <title>${escapeXml(doc.title)}</title>\n`;
   if (doc.context) xml += `  <context>${escapeXml(doc.context)}</context>\n`;
   xml += `  <hash>${escapeXml(doc.hash)}</hash>\n`;

@@ -645,6 +645,50 @@ function initializeDatabase(db: Database): void {
     )
   `);
 
+  // Migrate documents table: add source_path column if missing
+  {
+    const cols = db.prepare(`PRAGMA table_info(documents)`).all() as { name: string }[];
+    if (cols.length > 0 && !cols.some(c => c.name === 'source_path')) {
+      db.exec(`BEGIN`);
+      try {
+        db.exec(`ALTER TABLE documents RENAME TO documents_old`);
+        db.exec(`
+          CREATE TABLE documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            collection TEXT NOT NULL,
+            path TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            title TEXT NOT NULL,
+            hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            modified_at TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            FOREIGN KEY (hash) REFERENCES content(hash) ON DELETE CASCADE,
+            UNIQUE(collection, source_path)
+          )
+        `);
+        db.exec(`
+          INSERT INTO documents (id, collection, path, source_path, title, hash, created_at, modified_at, active)
+          SELECT id, collection, path, path as source_path, title, hash, created_at, modified_at, active
+          FROM documents_old
+        `);
+        db.exec(`DROP TABLE documents_old`);
+        db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection, active)`);
+        db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(hash)`);
+        db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path, active)`);
+        db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_source_path ON documents(collection, source_path)`);
+        // Recreate FTS triggers
+        db.exec(`DROP TRIGGER IF EXISTS documents_ai`);
+        db.exec(`DROP TRIGGER IF EXISTS documents_ad`);
+        db.exec(`DROP TRIGGER IF EXISTS documents_au`);
+        db.exec(`COMMIT`);
+      } catch (err) {
+        db.exec(`ROLLBACK`);
+        throw err;
+      }
+    }
+  }
+
   // Documents table - file system layer mapping virtual paths to content hashes
   // Collections are now managed in ~/.config/qmd/index.yml
   db.exec(`
@@ -652,19 +696,21 @@ function initializeDatabase(db: Database): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       collection TEXT NOT NULL,
       path TEXT NOT NULL,
+      source_path TEXT NOT NULL,
       title TEXT NOT NULL,
       hash TEXT NOT NULL,
       created_at TEXT NOT NULL,
       modified_at TEXT NOT NULL,
       active INTEGER NOT NULL DEFAULT 1,
       FOREIGN KEY (hash) REFERENCES content(hash) ON DELETE CASCADE,
-      UNIQUE(collection, path)
+      UNIQUE(collection, source_path)
     )
   `);
 
   db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection, active)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(hash)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path, active)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_documents_source_path ON documents(collection, source_path)`);
 
   // Cache table for LLM API calls
   db.exec(`
@@ -819,16 +865,16 @@ export type Store = {
 
   // Fuzzy matching and docid lookup
   findSimilarFiles: (query: string, maxDistance?: number, limit?: number) => string[];
-  matchFilesByGlob: (pattern: string) => { filepath: string; displayPath: string; bodyLength: number }[];
-  findDocumentByDocid: (docid: string) => { filepath: string; hash: string } | null;
+  matchFilesByGlob: (pattern: string) => { filepath: string; displayPath: string; sourcePath: string; bodyLength: number }[];
+  findDocumentByDocid: (docid: string) => { filepath: string; hash: string; sourcePath: string } | null;
 
   // Document indexing operations
   insertContent: (hash: string, content: string, createdAt: string) => void;
-  insertDocument: (collectionName: string, path: string, title: string, hash: string, createdAt: string, modifiedAt: string) => void;
-  findActiveDocument: (collectionName: string, path: string) => { id: number; hash: string; title: string } | null;
+  insertDocument: (collectionName: string, path: string, sourcePath: string, title: string, hash: string, createdAt: string, modifiedAt: string) => void;
+  findActiveDocument: (collectionName: string, sourcePath: string) => { id: number; hash: string; title: string } | null;
   updateDocumentTitle: (documentId: number, title: string, modifiedAt: string) => void;
   updateDocument: (documentId: number, title: string, hash: string, modifiedAt: string) => void;
-  deactivateDocument: (collectionName: string, path: string) => void;
+  deactivateDocument: (collectionName: string, sourcePath: string) => void;
   getActiveDocumentPaths: (collectionName: string) => string[];
 
   // Vector/embedding operations
@@ -907,11 +953,11 @@ export function createStore(dbPath?: string): Store {
 
     // Document indexing operations
     insertContent: (hash: string, content: string, createdAt: string) => insertContent(db, hash, content, createdAt),
-    insertDocument: (collectionName: string, path: string, title: string, hash: string, createdAt: string, modifiedAt: string) => insertDocument(db, collectionName, path, title, hash, createdAt, modifiedAt),
-    findActiveDocument: (collectionName: string, path: string) => findActiveDocument(db, collectionName, path),
+    insertDocument: (collectionName: string, path: string, sourcePath: string, title: string, hash: string, createdAt: string, modifiedAt: string) => insertDocument(db, collectionName, path, sourcePath, title, hash, createdAt, modifiedAt),
+    findActiveDocument: (collectionName: string, sourcePath: string) => findActiveDocument(db, collectionName, sourcePath),
     updateDocumentTitle: (documentId: number, title: string, modifiedAt: string) => updateDocumentTitle(db, documentId, title, modifiedAt),
     updateDocument: (documentId: number, title: string, hash: string, modifiedAt: string) => updateDocument(db, documentId, title, hash, modifiedAt),
-    deactivateDocument: (collectionName: string, path: string) => deactivateDocument(db, collectionName, path),
+    deactivateDocument: (collectionName: string, sourcePath: string) => deactivateDocument(db, collectionName, sourcePath),
     getActiveDocumentPaths: (collectionName: string) => getActiveDocumentPaths(db, collectionName),
 
     // Vector/embedding operations
@@ -932,6 +978,7 @@ export function createStore(dbPath?: string): Store {
 export type DocumentResult = {
   filepath: string;           // Full filesystem path
   displayPath: string;        // Short display path (e.g., "docs/readme.md")
+  sourcePath: string;         // Actual filesystem relative path (spaces/chars preserved)
   title: string;              // Document title (from first heading or filename)
   context: string | null;     // Folder context description if configured
   hash: string;               // Content hash for caching/change detection
@@ -1275,20 +1322,22 @@ export function insertDocument(
   db: Database,
   collectionName: string,
   path: string,
+  sourcePath: string,
   title: string,
   hash: string,
   createdAt: string,
   modifiedAt: string
 ): void {
   db.prepare(`
-    INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
-    VALUES (?, ?, ?, ?, ?, ?, 1)
-    ON CONFLICT(collection, path) DO UPDATE SET
+    INSERT INTO documents (collection, path, source_path, title, hash, created_at, modified_at, active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+    ON CONFLICT(collection, source_path) DO UPDATE SET
+      path = excluded.path,
       title = excluded.title,
       hash = excluded.hash,
       modified_at = excluded.modified_at,
       active = 1
-  `).run(collectionName, path, title, hash, createdAt, modifiedAt);
+  `).run(collectionName, path, sourcePath, title, hash, createdAt, modifiedAt);
 }
 
 /**
@@ -1297,12 +1346,12 @@ export function insertDocument(
 export function findActiveDocument(
   db: Database,
   collectionName: string,
-  path: string
+  sourcePath: string
 ): { id: number; hash: string; title: string } | null {
   const row = db.prepare(`
     SELECT id, hash, title FROM documents
-    WHERE collection = ? AND path = ? AND active = 1
-  `).get(collectionName, path) as { id: number; hash: string; title: string } | undefined;
+    WHERE collection = ? AND source_path = ? AND active = 1
+  `).get(collectionName, sourcePath) as { id: number; hash: string; title: string } | undefined;
   return row ?? null;
 }
 
@@ -1337,9 +1386,9 @@ export function updateDocument(
 /**
  * Deactivate a document (mark as inactive but don't delete).
  */
-export function deactivateDocument(db: Database, collectionName: string, path: string): void {
-  db.prepare(`UPDATE documents SET active = 0 WHERE collection = ? AND path = ? AND active = 1`)
-    .run(collectionName, path);
+export function deactivateDocument(db: Database, collectionName: string, sourcePath: string): void {
+  db.prepare(`UPDATE documents SET active = 0 WHERE collection = ? AND source_path = ? AND active = 1`)
+    .run(collectionName, sourcePath);
 }
 
 /**
@@ -1347,9 +1396,9 @@ export function deactivateDocument(db: Database, collectionName: string, path: s
  */
 export function getActiveDocumentPaths(db: Database, collectionName: string): string[] {
   const rows = db.prepare(`
-    SELECT path FROM documents WHERE collection = ? AND active = 1
-  `).all(collectionName) as { path: string }[];
-  return rows.map(r => r.path);
+    SELECT source_path FROM documents WHERE collection = ? AND active = 1
+  `).all(collectionName) as { source_path: string }[];
+  return rows.map(r => r.source_path);
 }
 
 export { formatQueryForEmbedding, formatDocForEmbedding };
@@ -1533,20 +1582,21 @@ export function isDocid(input: string): boolean {
  *
  * Accepts lenient input: #abc123, abc123, "#abc123", "abc123"
  */
-export function findDocumentByDocid(db: Database, docid: string): { filepath: string; hash: string } | null {
+export function findDocumentByDocid(db: Database, docid: string): { filepath: string; hash: string; sourcePath: string } | null {
   const shortHash = normalizeDocid(docid);
 
   if (shortHash.length < 1) return null;
 
   // Look up documents where hash starts with the short hash
   const doc = db.prepare(`
-    SELECT 'qmd://' || d.collection || '/' || d.path as filepath, d.hash
+    SELECT 'qmd://' || d.collection || '/' || d.path as filepath, d.hash, d.source_path
     FROM documents d
     WHERE d.hash LIKE ? AND d.active = 1
     LIMIT 1
-  `).get(`${shortHash}%`) as { filepath: string; hash: string } | null;
+  `).get(`${shortHash}%`) as { filepath: string; hash: string; source_path: string } | null;
 
-  return doc;
+  if (!doc) return null;
+  return { filepath: doc.filepath, hash: doc.hash, sourcePath: doc.source_path };
 }
 
 export function findSimilarFiles(db: Database, query: string, maxDistance: number = 3, limit: number = 5): string[] {
@@ -1564,24 +1614,26 @@ export function findSimilarFiles(db: Database, query: string, maxDistance: numbe
   return scored.map(f => f.path);
 }
 
-export function matchFilesByGlob(db: Database, pattern: string): { filepath: string; displayPath: string; bodyLength: number }[] {
+export function matchFilesByGlob(db: Database, pattern: string): { filepath: string; displayPath: string; sourcePath: string; bodyLength: number }[] {
   const allFiles = db.prepare(`
     SELECT
       'qmd://' || d.collection || '/' || d.path as virtual_path,
       LENGTH(content.doc) as body_length,
       d.path,
+      d.source_path,
       d.collection
     FROM documents d
     JOIN content ON content.hash = d.hash
     WHERE d.active = 1
-  `).all() as { virtual_path: string; body_length: number; path: string; collection: string }[];
+  `).all() as { virtual_path: string; body_length: number; path: string; source_path: string; collection: string }[];
 
   const isMatch = picomatch(pattern);
   return allFiles
-    .filter(f => isMatch(f.virtual_path) || isMatch(f.path))
+    .filter(f => isMatch(f.virtual_path) || isMatch(f.path) || isMatch(f.source_path))
     .map(f => ({
-      filepath: f.virtual_path,  // Virtual path for precise lookup
-      displayPath: f.path,        // Relative path for display
+      filepath: f.virtual_path,       // Virtual path for precise lookup
+      displayPath: f.path,             // Relative path for display
+      sourcePath: f.source_path,       // Actual filesystem relative path
       bodyLength: f.body_length
     }));
 }
@@ -2101,6 +2153,7 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
     SELECT
       'qmd://' || d.collection || '/' || d.path as filepath,
       d.collection || '/' || d.path as display_path,
+      d.source_path,
       d.title,
       content.doc as body,
       d.hash,
@@ -2121,7 +2174,7 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   sql += ` ORDER BY bm25_score ASC LIMIT ?`;
   params.push(limit);
 
-  const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; bm25_score: number }[];
+  const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; source_path: string; title: string; body: string; hash: string; bm25_score: number }[];
   return rows.map(row => {
     const collectionName = row.filepath.split('//')[1]?.split('/')[0] || "";
     // Convert bm25 (negative, lower is better) into a stable [0..1) score where higher is better.
@@ -2132,6 +2185,7 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
     return {
       filepath: row.filepath,
       displayPath: row.display_path,
+      sourcePath: row.source_path,
       title: row.title,
       hash: row.hash,
       docid: getDocid(row.hash),
@@ -2184,6 +2238,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
       cv.pos,
       'qmd://' || d.collection || '/' || d.path as filepath,
       d.collection || '/' || d.path as display_path,
+      d.source_path,
       d.title,
       content.doc as body
     FROM content_vectors cv
@@ -2200,7 +2255,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
 
   const docRows = db.prepare(docSql).all(...params) as {
     hash_seq: string; hash: string; pos: number; filepath: string;
-    display_path: string; title: string; body: string;
+    display_path: string; source_path: string; title: string; body: string;
   }[];
 
   // Combine with distances and dedupe by filepath
@@ -2221,6 +2276,7 @@ export async function searchVec(db: Database, query: string, model: string, limi
       return {
         filepath: row.filepath,
         displayPath: row.display_path,
+        sourcePath: row.source_path,
         title: row.title,
         hash: row.hash,
         docid: getDocid(row.hash),
@@ -2424,6 +2480,7 @@ export function reciprocalRankFusion(
 type DbDocRow = {
   virtual_path: string;
   display_path: string;
+  source_path: string;
   title: string;
   hash: string;
   collection: string;
@@ -2471,6 +2528,7 @@ export function findDocument(db: Database, filename: string, options: { includeB
   const selectCols = `
     'qmd://' || d.collection || '/' || d.path as virtual_path,
     d.collection || '/' || d.path as display_path,
+    d.source_path,
     d.title,
     d.hash,
     d.collection,
@@ -2537,6 +2595,7 @@ export function findDocument(db: Database, filename: string, options: { includeB
   return {
     filepath: virtualPath,
     displayPath: doc.display_path,
+    sourcePath: doc.source_path,
     title: doc.title,
     context,
     hash: doc.hash,
@@ -2615,6 +2674,7 @@ export function findDocuments(
   const selectCols = `
     'qmd://' || d.collection || '/' || d.path as virtual_path,
     d.collection || '/' || d.path as display_path,
+    d.source_path,
     d.title,
     d.hash,
     d.collection,
@@ -2692,6 +2752,7 @@ export function findDocuments(
       doc: {
         filepath: virtualPath,
         displayPath: row.display_path,
+        sourcePath: row.source_path,
         title: row.title || row.display_path.split('/').pop() || row.display_path,
         context,
         hash: row.hash,
@@ -2884,6 +2945,7 @@ export interface HybridQueryOptions {
 export interface HybridQueryResult {
   file: string;             // internal filepath (qmd://collection/path)
   displayPath: string;
+  sourcePath: string;       // actual filesystem relative path (spaces/chars preserved)
   title: string;
   body: string;             // full document body (for snippet extraction)
   bestChunk: string;        // best chunk text
@@ -2918,7 +2980,8 @@ export async function hybridQuery(
   const hooks = options?.hooks;
 
   const rankedLists: RankedResult[][] = [];
-  const docidMap = new Map<string, string>(); // filepath -> docid
+  const docidMap = new Map<string, string>();      // filepath -> docid
+  const sourcePathMap = new Map<string, string>(); // filepath -> sourcePath
   const hasVectors = !!store.db.prepare(
     `SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`
   ).get();
@@ -2945,7 +3008,7 @@ export async function hybridQuery(
 
   // Seed with initial FTS results (avoid re-running original query FTS)
   if (initialFts.length > 0) {
-    for (const r of initialFts) docidMap.set(r.filepath, r.docid);
+    for (const r of initialFts) { docidMap.set(r.filepath, r.docid); sourcePathMap.set(r.filepath, r.sourcePath); }
     rankedLists.push(initialFts.map(r => ({
       file: r.filepath, displayPath: r.displayPath,
       title: r.title, body: r.body || "", score: r.score,
@@ -2963,7 +3026,7 @@ export async function hybridQuery(
     if (q.type === 'lex') {
       const ftsResults = store.searchFTS(q.text, 20, collection);
       if (ftsResults.length > 0) {
-        for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
+        for (const r of ftsResults) { docidMap.set(r.filepath, r.docid); sourcePathMap.set(r.filepath, r.sourcePath); }
         rankedLists.push(ftsResults.map(r => ({
           file: r.filepath, displayPath: r.displayPath,
           title: r.title, body: r.body || "", score: r.score,
@@ -3001,7 +3064,7 @@ export async function hybridQuery(
         undefined, embedding
       );
       if (vecResults.length > 0) {
-        for (const r of vecResults) docidMap.set(r.filepath, r.docid);
+        for (const r of vecResults) { docidMap.set(r.filepath, r.docid); sourcePathMap.set(r.filepath, r.sourcePath); }
         rankedLists.push(vecResults.map(r => ({
           file: r.filepath, displayPath: r.displayPath,
           title: r.title, body: r.body || "", score: r.score,
@@ -3050,6 +3113,7 @@ export async function hybridQuery(
   // Position-aware weights: top retrieval results get more protection from reranker disagreement
   const candidateMap = new Map(candidates.map(c => [c.file, {
     displayPath: c.displayPath, title: c.title, body: c.body,
+    sourcePath: sourcePathMap.get(c.file) || "",
   }]));
   const rrfRankMap = new Map(candidates.map((c, i) => [c.file, i + 1]));
 
@@ -3071,6 +3135,7 @@ export async function hybridQuery(
     return {
       file: r.file,
       displayPath: candidate?.displayPath || "",
+      sourcePath: candidate?.sourcePath || "",
       title: candidate?.title || "",
       body: candidate?.body || "",
       bestChunk,
@@ -3103,6 +3168,7 @@ export interface VectorSearchOptions {
 export interface VectorSearchResult {
   file: string;
   displayPath: string;
+  sourcePath: string;       // actual filesystem relative path (spaces/chars preserved)
   title: string;
   body: string;
   score: number;
@@ -3150,6 +3216,7 @@ export async function vectorSearchQuery(
         allResults.set(r.filepath, {
           file: r.filepath,
           displayPath: r.displayPath,
+          sourcePath: r.sourcePath,
           title: r.title,
           body: r.body || "",
           score: r.score,
@@ -3245,7 +3312,8 @@ export async function structuredSearch(
   }
 
   const rankedLists: RankedResult[][] = [];
-  const docidMap = new Map<string, string>(); // filepath -> docid
+  const docidMap = new Map<string, string>();      // filepath -> docid
+  const sourcePathMap = new Map<string, string>(); // filepath -> sourcePath
   const hasVectors = !!store.db.prepare(
     `SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`
   ).get();
@@ -3259,7 +3327,7 @@ export async function structuredSearch(
       for (const coll of collectionList) {
         const ftsResults = store.searchFTS(search.query, 20, coll);
         if (ftsResults.length > 0) {
-          for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
+          for (const r of ftsResults) { docidMap.set(r.filepath, r.docid); sourcePathMap.set(r.filepath, r.sourcePath); }
           rankedLists.push(ftsResults.map(r => ({
             file: r.filepath, displayPath: r.displayPath,
             title: r.title, body: r.body || "", score: r.score,
@@ -3290,7 +3358,7 @@ export async function structuredSearch(
             undefined, embedding
           );
           if (vecResults.length > 0) {
-            for (const r of vecResults) docidMap.set(r.filepath, r.docid);
+            for (const r of vecResults) { docidMap.set(r.filepath, r.docid); sourcePathMap.set(r.filepath, r.sourcePath); }
             rankedLists.push(vecResults.map(r => ({
               file: r.filepath, displayPath: r.displayPath,
               title: r.title, body: r.body || "", score: r.score,
@@ -3347,6 +3415,7 @@ export async function structuredSearch(
   // Step 6: Blend RRF position score with reranker score
   const candidateMap = new Map(candidates.map(c => [c.file, {
     displayPath: c.displayPath, title: c.title, body: c.body,
+    sourcePath: sourcePathMap.get(c.file) || "",
   }]));
   const rrfRankMap = new Map(candidates.map((c, i) => [c.file, i + 1]));
 
@@ -3368,6 +3437,7 @@ export async function structuredSearch(
     return {
       file: r.file,
       displayPath: candidate?.displayPath || "",
+      sourcePath: candidate?.sourcePath || "",
       title: candidate?.title || "",
       body: candidate?.body || "",
       bestChunk,

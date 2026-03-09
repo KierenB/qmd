@@ -155,9 +155,9 @@ async function insertTestDocument(
 
   // Insert document
   const result = db.prepare(`
-    INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(collectionName, path, title, hash, now, now, active);
+    INSERT INTO documents (collection, path, source_path, title, hash, created_at, modified_at, active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(collectionName, path, path, title, hash, now, now, active);
 
   return Number(result.lastInsertRowid);
 }
@@ -2717,7 +2717,7 @@ describe("Content-Addressable Storage", () => {
     const oldContent = "# First Version";
     const oldHash = await hashContent(oldContent);
     store.insertContent(oldHash, oldContent, now);
-    store.insertDocument(collectionName, "docs/foo.md", "foo", oldHash, now, now);
+    store.insertDocument(collectionName, "docs/foo.md", "docs/foo.md", "foo", oldHash, now, now);
 
     // Simulate file removal during update pass.
     store.deactivateDocument(collectionName, "docs/foo.md");
@@ -2729,7 +2729,7 @@ describe("Content-Addressable Storage", () => {
     store.insertContent(newHash, newContent, now);
 
     expect(() => {
-      store.insertDocument(collectionName, "docs/foo.md", "foo", newHash, now, now);
+      store.insertDocument(collectionName, "docs/foo.md", "docs/foo.md", "foo", newHash, now, now);
     }).not.toThrow();
 
     const rows = store.db.prepare(`

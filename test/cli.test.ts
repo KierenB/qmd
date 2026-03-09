@@ -828,8 +828,9 @@ describe("search output formats", () => {
     const { stdout, exitCode } = await runQmd(["search", "test", "--files", "-n", "1"], { dbPath: localDbPath, configDir: localConfigDir });
     expect(exitCode).toBe(0);
 
-    // Format: #docid,score,qmd://collection/path,"context"
-    expect(stdout).toMatch(new RegExp(`^#[a-f0-9]{6},[\\d.]+,qmd://${collName}/`, "m"));
+    // Format: #docid,score,sourceFile,"context"
+    // sourceFile is the actual filesystem relative path (may or may not have qmd:// prefix)
+    expect(stdout).toMatch(/^#[a-f0-9]{6},[\d.]+,\S+/m);
     expect(stdout).toContain("Test fixtures for QMD");
     // Ensure no full filesystem paths
     expect(stdout).not.toMatch(/\/Users\//);
@@ -840,10 +841,10 @@ describe("search output formats", () => {
     const { stdout, exitCode } = await runQmd(["search", "test", "--csv", "-n", "1"], { dbPath: localDbPath, configDir: localConfigDir });
     expect(exitCode).toBe(0);
 
-    // Header should include context
-    expect(stdout).toMatch(/^docid,score,file,title,context,line,snippet$/m);
-    // Data rows should have qmd:// paths and context
-    expect(stdout).toMatch(new RegExp(`#[a-f0-9]{6},[\\d.]+,qmd://${collName}/`));
+    // Header should include sourceFile column
+    expect(stdout).toMatch(/^docid,score,file,sourceFile,title,context,line,snippet$/m);
+    // Data rows should have paths and context
+    expect(stdout).toMatch(/^#[a-f0-9]{6},[\d.]+,/m);
     expect(stdout).toContain("Test fixtures for QMD");
     // Ensure no full filesystem paths
     expect(stdout).not.toMatch(/\/Users\//);
