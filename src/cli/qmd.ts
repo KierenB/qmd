@@ -3992,6 +3992,19 @@ if (isMain) {
   // or use createStore() with an explicit path.
   enableProductionMode();
 
+  // A short consumer closes the pipe before the CLI finishes writing
+  // (`qmd status | head -5`). With no handler the next console.log raises an
+  // unhandled EPIPE and Node aborts with a stack trace instead of exiting
+  // quietly, and whether it happens at all depends on the race between our
+  // write and the consumer's exit — so the same pipeline fails only sometimes.
+  // Registered inside the isMain guard so importing this module for its exports
+  // does not attach process-wide handlers.
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EPIPE") process.exit(0);
+    });
+  }
+
   const cli = parseCLI();
 
   if (cli.values.version) {
