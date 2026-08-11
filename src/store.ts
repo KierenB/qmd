@@ -907,23 +907,27 @@ function rebuildFTSForCjkNormalization(db: Database): void {
       }
     });
 
-    // .iterate() pulls rows one at a time from SQLite rather than materializing
-    // the entire result set (every document body) into a JS array up front.
-    const iterator = db.prepare(`
+    // Read one keyset-paginated page at a time rather than streaming a single
+    // .iterate() cursor: better-sqlite3 refuses to begin a transaction while a
+    // statement iterator is live on the same connection ("This database
+    // connection is busy executing a query"), so a cursor held open across
+    // flushBatch() breaks every library larger than BATCH_SIZE. LIMIT keeps the
+    // whole result set (every document body) out of memory just as .iterate()
+    // did, and each page is fully drained before its transaction opens.
+    const selectPage = db.prepare(`
       SELECT d.id, d.collection, d.path, d.title, content.doc as body
       FROM documents d
       JOIN content ON content.hash = d.hash
-      WHERE d.active = 1
-    `).iterate<FtsRow>();
+      WHERE d.active = 1 AND d.id > ?
+      ORDER BY d.id
+      LIMIT ${BATCH_SIZE}
+    `);
 
-    for (const row of iterator) {
-      batch.push(row);
-      if (batch.length >= BATCH_SIZE) {
-        flushBatch();
-        batch = [];
-      }
-    }
-    if (batch.length > 0) {
+    let lastId = 0;
+    for (;;) {
+      batch = selectPage.all<FtsRow>(lastId);
+      if (batch.length === 0) break;
+      lastId = batch[batch.length - 1]!.id;
       flushBatch();
     }
 

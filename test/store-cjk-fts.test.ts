@@ -6,15 +6,22 @@
  * front, loaded every document body into memory via .all() inside a single
  * giant transaction, and left FTS empty on a mid-rebuild crash. The new
  * implementation:
- *   - streams source rows via .iterate() (never materializes all bodies),
+ *   - reads source rows in keyset-paginated pages (never materializes all bodies),
  *   - builds a separate documents_fts_rebuild shadow table in batches,
  *   - atomically swaps it in only after a complete pass,
  *   - drops a lingering shadow table from a prior crashed run on the next run.
  *
+ * An earlier form of that fix streamed the scan with a single .iterate() cursor
+ * and flushed batches inside the loop. better-sqlite3 refuses to begin a
+ * transaction while a cursor is live on the same connection, so any library
+ * above BATCH_SIZE died with "This database connection is busy executing a
+ * query" — and, because the version marker was never stamped, on every
+ * subsequent open too. The >BATCH_SIZE test below covers that.
+ *
  * These tests exercise the migration through createStore()/openDatabase() on a
  * pre-seeded DB that omits the fts_cjk_normalized_version marker (forcing a
- * rebuild on open), plus a structural assertion that .iterate() — not .all() —
- * drives the body scan.
+ * rebuild on open), plus a structural assertion that the body scan reads
+ * bounded pages and holds no cursor across a flush.
  *
  * Run with: bun test test/store-cjk-fts.test.ts
  *        or: pnpm test:node test/store-cjk-fts.test.ts
@@ -134,11 +141,11 @@ function activeDocCount(db: Database): number {
 }
 
 // =============================================================================
-// Test 1 — structural: rebuild streams via .iterate(), never .all()
+// Test 1 — structural: rebuild reads bounded pages, holding no live cursor
 // =============================================================================
 
-describe("rebuildFTSForCjkNormalization — streaming source scan", () => {
-  test("body scan uses .iterate(), not .all()", () => {
+describe("rebuildFTSForCjkNormalization — paged source scan", () => {
+  test("body scan reads bounded pages and holds no cursor across a flush", () => {
     const __filename = fileURLToPath(import.meta.url);
     const storeSrc = readFileSync(
       join(dirname(__filename), "..", "src", "store.ts"),
@@ -162,11 +169,14 @@ describe("rebuildFTSForCjkNormalization — streaming source scan", () => {
       .map(line => line.replace(/\/\/.*$/, ""))
       .join("\n");
 
-    // The source-row scan must stream one row at a time.
-    expect(fnBody).toMatch(/\.iterate</);
-    // It must NOT pull the whole result set (every document body) into a JS
-    // array — that is the OOM regression this fix removes.
-    expect(fnBody).not.toMatch(/\.all\(/);
+    // The source-row scan must be bounded per read, so the whole result set
+    // (every document body) is never in a JS array at once — the OOM
+    // regression this fix removes.
+    expect(fnBody).toMatch(/LIMIT \$\{BATCH_SIZE\}/);
+    // And it must NOT hold a statement iterator open, because better-sqlite3
+    // refuses to begin a transaction while a cursor is live on the same
+    // connection — the crash this fix removes.
+    expect(fnBody).not.toMatch(/\.iterate\b/);
     // Sanity: it builds into a shadow table and atomically swaps it in via
     // INSERT INTO … SELECT (not ALTER TABLE … RENAME, which triggers SQLite
     // 3.25+ re-validation of dependent trigger bodies).
@@ -246,6 +256,55 @@ describe("rebuildFTSForCjkNormalization — large-library full migration", () =>
       ).get();
       // bun:sqlite .get() returns null, better-sqlite3 returns undefined for no-row.
       expect(shadow ?? undefined).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  test("indexes every active doc when the library exceeds BATCH_SIZE (600 docs)", async () => {
+    // BATCH_SIZE is 500, so this is the first case where a flush happens while
+    // the source scan is still mid-way through the library. The previous
+    // .iterate() implementation threw "This database connection is busy
+    // executing a query" on that first flush, leaving the version marker
+    // unstamped so every later open retried and failed the same way.
+    const DOC_COUNT = 600;
+
+    {
+      const seed = openDatabase(dbPath);
+      createBaseSchema(seed);
+      seed.exec(`BEGIN`);
+      for (let i = 1; i <= DOC_COUNT; i++) {
+        seedDocument(seed, {
+          id: i,
+          collection: "wide",
+          path: `doc-${i}.md`,
+          title: `Document ${i}`,
+          body: `body text for document ${i} unique-token-${i}`,
+        });
+      }
+      seed.exec(`COMMIT`);
+      expect(ftsRowCount(seed)).toBe(0);
+      seed.close();
+    }
+
+    const store = createStore(dbPath);
+    try {
+      const db = store.db;
+      const ver = db.prepare(
+        `SELECT value FROM store_config WHERE key = 'fts_cjk_normalized_version'`
+      ).get() as { value?: string } | undefined;
+      expect(ver?.value).toBe(FTS_CJK_NORMALIZED_VERSION);
+
+      // Every doc indexed — no page dropped or double-counted at a batch edge.
+      expect(ftsRowCount(db)).toBe(DOC_COUNT);
+      expect(ftsRowCount(db)).toBe(activeDocCount(db));
+
+      // Spot-check a doc from the first page, a batch boundary, and the last page.
+      for (const i of [1, 500, 501, DOC_COUNT]) {
+        const hits = store.searchFTS(`unique-token-${i}`, 10, "wide");
+        expect(hits.length).toBe(1);
+        expect(hits[0]!.displayPath).toBe(`wide/doc-${i}.md`);
+      }
     } finally {
       store.close();
     }
